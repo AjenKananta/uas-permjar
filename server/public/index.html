@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Realtime Whiteboard</title>
+
+  <style>
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Arial, sans-serif;
+      background: linear-gradient(135deg, #667eea, #764ba2);
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    .app {
+      background: #fff;
+      width: 950px;
+      max-width: 95%;
+      border-radius: 12px;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.2);
+      padding: 20px;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      text-align: center;
+    }
+
+    .top-bar, .tool-bar {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    input, select {
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid #ccc;
+    }
+
+    button {
+      padding: 8px 14px;
+      border: none;
+      border-radius: 6px;
+      background: #667eea;
+      color: white;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    button.active {
+      background: #ff9800;
+    }
+
+    canvas {
+      border: 2px solid #333;
+      border-radius: 10px;
+      background: #fff;
+      cursor: crosshair;
+    }
+
+    .status {
+      text-align: center;
+      font-size: 13px;
+      margin-top: 8px;
+      color: #555;
+    }
+  </style>
+</head>
+
+<body>
+
+<div class="app">
+  <h2>🖊️ Realtime Collaborative Whiteboard</h2>
+
+  <!-- ROOM -->
+  <div class="top-bar">
+    <input id="room" placeholder="Room ID">
+    <button onclick="joinRoom()">Join Room</button>
+  </div>
+
+  <!-- TOOLS -->
+  <div class="tool-bar">
+    <button id="penBtn" class="active" onclick="setTool('pen')">✏️ Pen</button>
+    <button id="eraserBtn" onclick="setTool('eraser')">🧽 Eraser</button>
+
+    <select id="colorPicker" onchange="setColor(this.value)">
+      <option value="#000000">Black</option>
+      <option value="#ff0000">Red</option>
+      <option value="#2196f3">Blue</option>
+      <option value="#4caf50">Green</option>
+    </select>
+
+    <button onclick="clearBoard()">🗑️ Clear</button>
+  </div>
+
+  <canvas id="board" width="750" height="450"></canvas>
+
+  <div class="status" id="status">
+    Status: Belum terhubung
+  </div>
+</div>
+
+<script>
+let ws, pc, channel;
+let canvas = document.getElementById("board");
+let ctx = canvas.getContext("2d");
+let drawing = false;
+let lastX, lastY;
+let tool = "pen";
+let color = "#000000";
+let statusText = document.getElementById("status");
+
+function joinRoom() {
+  const room = document.getElementById("room").value;
+  if (!room) return alert("Masukkan Room ID");
+
+  ws = new WebSocket("ws://localhost:8080/ws");
+
+  ws.onopen = () => {
+    statusText.innerText = "Status: Terhubung ke server";
+    ws.send(JSON.stringify({ type: "join", room }));
+    initWebRTC(room);
+  };
+
+  ws.onmessage = async (msg) => {
+    const data = JSON.parse(msg.data);
+
+    if (data.type === "offer") {
+      await pc.setRemoteDescription(data.data);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(JSON.stringify({ type: "answer", room, data: answer }));
+    }
+
+    if (data.type === "answer") {
+      await pc.setRemoteDescription(data.data);
+    }
+
+    if (data.type === "candidate") {
+      await pc.addIceCandidate(data.data);
+    }
+  };
+}
+
+function initWebRTC(room) {
+  pc = new RTCPeerConnection();
+
+  channel = pc.createDataChannel("draw");
+  setupChannel();
+
+  pc.ondatachannel = e => {
+    channel = e.channel;
+    setupChannel();
+  };
+
+  pc.onicecandidate = e => {
+    if (e.candidate) {
+      ws.send(JSON.stringify({ type: "candidate", room, data: e.candidate }));
+    }
+  };
+
+  pc.createOffer().then(offer => {
+    pc.setLocalDescription(offer);
+    ws.send(JSON.stringify({ type: "offer", room, data: offer }));
+  });
+}
+
+function setupChannel() {
+  channel.onopen = () => {
+    statusText.innerText = "Status: Terhubung P2P (WebRTC)";
+  };
+
+  channel.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.action === "clear") {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    } else {
+      drawLine(d);
+    }
+  };
+}
+
+function setTool(t) {
+  tool = t;
+  document.getElementById("penBtn").classList.remove("active");
+  document.getElementById("eraserBtn").classList.remove("active");
+  document.getElementById(t + "Btn").classList.add("active");
+}
+
+function setColor(c) {
+  color = c;
+}
+
+function clearBoard() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (channel) {
+    channel.send(JSON.stringify({ action: "clear" }));
+  }
+}
+
+canvas.onmousedown = e => {
+  drawing = true;
+  lastX = e.offsetX;
+  lastY = e.offsetY;
+};
+
+canvas.onmouseup = () => drawing = false;
+
+canvas.onmousemove = e => {
+  if (!drawing || !channel) return;
+
+  const data = {
+    x1: lastX,
+    y1: lastY,
+    x2: e.offsetX,
+    y2: e.offsetY,
+    tool,
+    color
+  };
+
+  drawLine(data);
+  channel.send(JSON.stringify(data));
+
+  lastX = e.offsetX;
+  lastY = e.offsetY;
+};
+
+function drawLine(d) {
+  ctx.beginPath();
+  ctx.moveTo(d.x1, d.y1);
+  ctx.lineTo(d.x2, d.y2);
+
+  if (d.tool === "eraser") {
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 15;
+  } else {
+    ctx.strokeStyle = d.color;
+    ctx.lineWidth = 2;
+  }
+
+  ctx.stroke();
+}
+</script>
+
+</body>
+</html>
